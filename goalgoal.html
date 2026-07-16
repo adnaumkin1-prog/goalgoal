@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Пенальти</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      background: linear-gradient(to bottom, #87CEEB, #E0F7FA);
+      overflow: hidden;
+      touch-action: none;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    #ui {
+      padding: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(255,255,255,0.8);
+      font-size: 14px;
+    }
+    #score, #lives, #timer { font-weight: bold; }
+    #gameArea {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    #menu, #gameOver {
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.7);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      color: white;
+      z-index: 10;
+    }
+    #menu.hidden, #gameOver.hidden { display: none; }
+    button {
+      margin: 8px;
+      padding: 12px 24px;
+      font-size: 16px;
+      border: none;
+      border-radius: 8px;
+      background: #4CAF50;
+      color: white;
+      cursor: pointer;
+    }
+    button:active { transform: scale(0.95); }
+    .difficulty-btn { background: #2196F3; }
+    .difficulty-btn.active { background: #0D47A1; }
+    #difficultySelect { display: flex; gap: 10px; margin-bottom: 20px; }
+    #finalScore { font-size: 24px; margin: 20px 0; }
+    #shareBtn { background: #FF9800; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div>Счёт: <span id="score">0</span></div>
+    <div>Жизни: <span id="lives">❤️❤️</span></div>
+    <div>Таймер: <span id="timer">10</span>с</div>
+  </div>
+
+  <div id="gameArea">
+    <canvas id="gameCanvas"></canvas>
+  </div>
+
+  <div id="menu">
+    <h1>⚽ Пенальти</h1>
+    <div id="difficultySelect">
+      <button class="difficulty-btn active" data-diff="easy">Лёгкий</button>
+      <button class="difficulty-btn" data-diff="medium">Средний</button>
+      <button class="difficulty-btn" data-diff="hard">Сложный</button>
+    </div>
+    <button id="startBtn">Ударить</button>
+    <button id="recordsBtn">Рекорды</button>
+  </div>
+
+  <div id="gameOver" class="hidden">
+    <h1>Игра окончена</h1>
+    <div id="finalScore">Счёт: 0</div>
+    <div id="bestScore">Рекорд: 0</div>
+    <button id="restartBtn">Играть снова</button>
+    <button id="shareBtn">Поделиться</button>
+  </div>
+
+  <script>
+    // --- Telegram Web App ---
+    const tg = window.Telegram.WebApp;
+    tg.ready();
+    tg.expand();
+
+    // --- Состояние игры ---
+    let score = 0;
+    let lives = 2;
+    let difficulty = 'easy'; // easy, medium, hard
+    let gameActive = false;
+    let timer = 10;
+    let timerInterval = null;
+    let bestScore = parseInt(localStorage.getItem('penalty_best') || '0');
+
+    // --- Canvas ---
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    let cw, ch;
+
+    function resize() {
+      cw = canvas.width = canvas.parentElement.clientWidth;
+      ch = canvas.height = canvas.parentElement.clientHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // --- Параметры игры ---
+    const goal = { x: cw / 2, y: ch * 0.3, width: cw * 0.6, height: ch * 0.25 };
+    const ball = { x: cw / 2, y: ch * 0.85, radius: 15, vx: 0, vy: 0, inAir: false };
+    const keeper = { x: cw / 2, y: goal.y + goal.height / 2, width: 40, height: 60, vx: 0, targetX: cw / 2 };
+
+    // --- Сложность ---
+    const diffParams = {
+      easy: { speed: 2, reaction: 0.02, error: 0.3 },
+      medium: { speed: 4, reaction: 0.04, error: 0.15 },
+      hard: { speed: 6, reaction: 0.07, error: 0.05 }
+    };
+
+    // --- UI ---
+    const scoreEl = document.getElementById('score');
+    const livesEl = document.getElementById('lives');
+    const timerEl = document.getElementById('timer');
+    const menu = document.getElementById('menu');
+    const gameOver = document.getElementById('gameOver');
+    const finalScoreEl = document.getElementById('finalScore');
+    const bestScoreEl = document.getElementById('bestScore');
+
+    function updateUI() {
+      scoreEl.textContent = score;
+      livesEl.textContent = '❤️'.repeat(lives);
+      timerEl.textContent = timer;
+    }
+
+    // --- Свайп ---
+    let touchStartX = 0, touchStartY = 0;
+    canvas.addEventListener('touchstart', e => {
+      if (!gameActive || ball.inAir) return;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+    });
+
+    canvas.addEventListener('touchend', e => {
+      if (!gameActive || ball.inAir) return;
+      const touchEndX = e.changedTouches[0].clientX;
+      const touchEndY = e.changedTouches[0].clientY;
+      const dx = touchEndX - touchStartX;
+      const dy = touchEndY - touchStartY;
+      shoot(dx, dy);
+    });
+
+    function shoot(dx, dy) {
+      ball.inAir = true;
+      const power = Math.min(Math.sqrt(dx*dx + dy*dy) / 10, 25);
+      const angle = Math.atan2(dy, dx);
+      ball.vx = Math.cos(angle) * power;
+      ball.vy = Math.sin(angle) * power;
+
+      // Вибрация
+      if (tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
+
+      // Цель вратаря с ошибкой
+      const params = diffParams[difficulty];
+      const targetX = ball.x + ball.vx * 20;
+      const errorOffset = (Math.random() - 0.5) * cw * params.error;
+      keeper.targetX = Math.max(goal.x - goal.width/2, Math.min(goal.x + goal.width/2, targetX + errorOffset));
+    }
+
+    // --- Логика ---
+    function startGame() {
+      score = 0;
+      lives = 2;
+      gameActive = true;
+      menu.classList.add('hidden');
+      gameOver.classList.add('hidden');
+      resetBall();
+      startTimer();
+      updateUI();
+      loop();
+    }
+
+    function resetBall() {
+      ball.x = cw / 2;
+      ball.y = ch * 0.85;
+      ball.vx = 0;
+      ball.vy = 0;
+      ball.inAir = false;
+      keeper.x = cw / 2;
+    }
+
+    function startTimer() {
+      clearInterval(timerInterval);
+      timer = 10;
+      updateUI();
+      timerInterval = setInterval(() => {
+        if (!gameActive) return;
+        timer--;
+        updateUI();
+        if (timer <= 0) {
+          miss();
+        }
+      }, 1000);
+    }
+
+    function goalScored() {
+      score++;
+      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('success');
+      // Конфетти (упрощённо)
+      for (let i = 0; i < 30; i++) {
+        confetti.push({
+          x: ball.x,
+          y: ball.y,
+          vx: (Math.random() - 0.5) * 10,
+          vy: (Math.random() - 0.5) * 10,
+          life: 60,
+          color: `hsl(${Math.random()*360},100%,50%)`
+        });
+      }
+      updateUI();
+      setTimeout(() => {
+        if (lives > 0) {
+          resetBall();
+          startTimer();
+        }
+      }, 1000);
+    }
+
+    function miss() {
+      lives--;
+      if (tg.HapticFeedback) tg.HapticFeedback.notificationOccurred('error');
+      updateUI();
+      if (lives <= 0) {
+        endGame();
+      } else {
+        setTimeout(() => {
+          resetBall();
+          startTimer();
+        }, 1000);
+      }
+    }
+
+    function endGame() {
+      gameActive = false;
+      clearInterval(timerInterval);
+      if (score > bestScore) {
+        bestScore = score;
+        localStorage.setItem('penalty_best', bestScore.toString());
+      }
+      finalScoreEl.textContent = `Счёт: ${score}`;
+      bestScoreEl.textContent = `Рекорд: ${bestScore}`;
+      gameOver.classList.remove('hidden');
+    }
+
+    // --- Конфетти ---
+    const confetti = [];
+    function updateConfetti() {
+      for (let i = confetti.length - 1; i >= 0; i--) {
+        const c = confetti[i];
+        c.x += c.vx;
+        c.y += c.vy;
+        c.vy += 0.2;
+        c.life--;
+        if (c.life <= 0) confetti.splice(i, 1);
+      }
+    }
+
+    function drawConfetti() {
+      confetti.forEach(c => {
+        ctx.fillStyle = c.color;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // --- Отрисовка ---
+    function drawField() {
+      // Трава
+      ctx.fillStyle = '#4CAF50';
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Ворота
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(goal.x - goal.width/2, goal.y, goal.width, goal.height);
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(goal.x - goal.width/2, goal.y, goal.width, goal.height);
+
+      // Сетка
+      ctx.strokeStyle = '#DDD';
+      ctx.lineWidth = 1;
+      for (let i = 0; i < goal.width; i+=10) {
+        ctx.beginPath();
+        ctx.moveTo(goal.x - goal.width/2 + i, goal.y);
+        ctx.lineTo(goal.x - goal.width/2 + i, goal.y + goal.height);
+        ctx.stroke();
+      }
+
+      // Игрок (схематично)
+      ctx.fillStyle = '#FF5722';
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y + 30, 10, 0, Math.PI*2);
+      ctx.fill();
+
+      // Вратарь
+      ctx.fillStyle = '#2196F3';
+      ctx.fillRect(keeper.x - keeper.width/2, keeper.y - keeper.height/2, keeper.width, keeper.height);
+
+      // Мяч
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // --- Обновление ---
+    function update() {
+      if (!gameActive) return;
+
+      // Движение мяча
+      if (ball.inAir) {
+        ball.x += ball.vx;
+        ball.y += ball.vy;
+        ball.vy += 0.3; // гравитация
+
+        // Проверка гола
+        if (ball.y <= goal.y + goal.height &&
+            ball.x >= goal.x - goal.width/2 &&
+            ball.x <= goal.x + goal.width/2 &&
+            ball.vy < 0) {
+          // Проверка, отбил ли вратарь
+          if (Math.abs(ball.x - keeper.x) > 20) {
+            goalScored();
+          } else {
+            miss();
+          }
+          ball.inAir = false;
+        }
+
+        // Промах мимо ворот
+        if (ball.y < goal.y - 50 || ball.x < 0 || ball.x > cw) {
+          miss();
+          ball.inAir = false;
+        }
+      }
+
+      // Движение вратаря
+      const params = diffParams[difficulty];
+      const dx = keeper.targetX - keeper.x;
+      keeper.x += dx * params.reaction;
+      keeper.x = Math.max(goal.x - goal.width/2 + keeper.width/2, Math.min(goal.x + goal.width/2 - keeper.width/2, keeper.x));
+
+      updateConfetti();
+    }
+
+    function loop() {
+      if (!gameActive) return;
+      ctx.clearRect(0, 0, cw, ch);
+      drawField();
+      drawConfetti();
+      update();
+      requestAnimationFrame(loop);
+    }
+
+    // --- Кнопки ---
+    document.getElementById('startBtn').addEventListener('click', startGame);
+    document.getElementById('restartBtn').addEventListener('click', startGame);
+
+    document.getElementById('recordsBtn').addEventListener('click', () => {
+      tg.showAlert(`Твой рекорд: ${bestScore}`);
+    });
+
+    document.getElementById('shareBtn').addEventListener('click', () => {
+      tg.shareUrl(`https://t.me/share/url?url=${encodeURIComponent(window.location.href)}&text=${encodeURIComponent(`Я забил ${score} голов в Пенальти!`)}`);
+    });
+
+    // Выбор сложности
+    document.querySelectorAll('.difficulty-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.difficulty-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        difficulty = btn.dataset.diff;
+      });
+    });
+
+    // Инициализация
+    updateUI();
+  </script>
+</body>
+</html>
